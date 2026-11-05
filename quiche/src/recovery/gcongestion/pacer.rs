@@ -85,8 +85,7 @@ impl Pacer {
     /// implementation, and an optional throttling as specified by
     /// `max_pacing_rate`.
     pub(crate) fn new(
-        enabled: bool, congestion: Congestion,
-        max_pacing_rate: Option<Bandwidth>,
+        enabled: bool, congestion: Congestion, max_pacing_rate: Option<Bandwidth>,
     ) -> Self {
         Pacer {
             enabled,
@@ -143,9 +142,8 @@ impl Pacer {
 
         // If in recovery, the connection is not coming out of quiescence.
         if bytes_in_flight == 0 && !self.sender.is_in_recovery() {
-            // Add more burst tokens anytime the connection is leaving quiescence,
-            // but limit it to the equivalent of a single bulk write,
-            // not exceeding the current CWND in packets.
+            // When leaving quiescence, replenish burst tokens up to one bulk
+            // write without exceeding the current CWND in packets.
             self.burst_tokens = self
                 .initial_burst_size
                 .min(self.sender.get_congestion_window_in_packets());
@@ -166,8 +164,8 @@ impl Pacer {
             .transfer_time(bytes as u64);
 
         if !self.pacing_limited || self.lumpy_tokens == 0 {
-            // Reset lumpy_tokens_ if either application or cwnd throttles sending
-            // or token runs out.
+            // Reset `lumpy_tokens` if the application or congestion window
+            // throttles sending, or if the token runs out.
             self.lumpy_tokens = 1.max(LUMPY_PACING_SIZE.min(
                 (self.sender.get_congestion_window_in_packets() as f64 *
                     LUMPY_PACING_CWND_FRACTION) as usize,
@@ -265,6 +263,10 @@ impl Pacer {
         self.sender.max_bandwidth()
     }
 
+    pub fn rtt_persistent_jump_count(&self) -> u64 {
+        self.sender.rtt_persistent_jump_count()
+    }
+
     #[cfg(feature = "qlog")]
     pub fn send_rate(&self) -> Option<Bandwidth> {
         self.sender.send_rate()
@@ -295,13 +297,65 @@ impl Pacer {
         self.sender.ssthresh()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qlog"))]
     pub fn is_app_limited(&self, bytes_in_flight: usize) -> bool {
         !self.is_cwnd_limited(bytes_in_flight)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qlog"))]
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         !self.pacing_limited && self.sender.is_cwnd_limited(bytes_in_flight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::recovery::gcongestion::bbr2::BBRv2;
+
+    #[test]
+    fn bbr2_replenishes_unpaced_burst_after_quiescence() {
+        let now = Instant::now();
+        let initial_rtt = Duration::from_millis(100);
+        let rtt = RttStats::new(initial_rtt, Duration::from_millis(25));
+        let mut stats = RecoveryStats::default();
+        let bbr = BBRv2::new(20, 10_000, 1200, initial_rtt, None);
+        let mut pacer = Pacer::new(true, Congestion::BBRv2(bbr), None);
+
+        for pn in 0..INITIAL_UNPACED_BURST {
+            pacer.on_packet_sent(now, pn * 1200, pn as u64, 1200, true, &rtt);
+        }
+        assert_eq!(pacer.burst_tokens, 0);
+
+        let acked = (0..INITIAL_UNPACED_BURST)
+            .map(|pn| Acked {
+                pkt_num: pn as u64,
+                time_sent: now,
+            })
+            .collect::<Vec<_>>();
+        pacer.on_congestion_event(
+            true,
+            INITIAL_UNPACED_BURST * 1200,
+            0,
+            now + initial_rtt,
+            &acked,
+            &[],
+            INITIAL_UNPACED_BURST as u64,
+            &rtt,
+            &mut stats,
+        );
+
+        pacer.on_packet_sent(
+            now + Duration::from_secs(1),
+            0,
+            INITIAL_UNPACED_BURST as u64,
+            1200,
+            true,
+            &rtt,
+        );
+        assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST - 1);
+        assert!(pacer.get_next_release_time().allow_burst);
     }
 }

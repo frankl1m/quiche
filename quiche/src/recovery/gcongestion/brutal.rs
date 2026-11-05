@@ -221,6 +221,13 @@ pub(crate) struct Brutal {
 }
 
 impl Brutal {
+    pub(super) fn rtt_persistent_jump_count(&self) -> u64 {
+        match &self.mode {
+            Mode::Bbr(bbr) => bbr.rtt_persistent_jump_count(),
+            Mode::Brutal(_) => 0,
+        }
+    }
+
     pub fn new(
         initial_congestion_window: usize, max_congestion_window: usize,
         max_segment_size: usize, initial_rtt: Duration,
@@ -539,10 +546,7 @@ mod tests {
         // 1 MB/s * 125 ms * 2 / 1.0
         assert_eq!(brutal.get_congestion_window(), 250_000);
         assert_eq!(expected_cwnd(RATE, 1.0), 250_000);
-        assert_eq!(
-            brutal.get_congestion_window_in_packets(),
-            250_000 / MSS
-        );
+        assert_eq!(brutal.get_congestion_window_in_packets(), 250_000 / MSS);
         assert!(brutal.can_send(250_000));
         assert!(!brutal.can_send(250_001));
 
@@ -629,10 +633,7 @@ mod tests {
 
         // Starts delegating to BBRv2.
         assert!(matches!(brutal.mode, Mode::Bbr(_)));
-        assert_eq!(
-            brutal.get_congestion_window(),
-            INITIAL_WINDOW_PACKETS * MSS
-        );
+        assert_eq!(brutal.get_congestion_window(), INITIAL_WINDOW_PACKETS * MSS);
         assert_eq!(brutal.max_burst_packets(), None);
 
         // Setting a rate switches to Brutal, seeding the smoothed RTT.
@@ -646,10 +647,7 @@ mod tests {
         // Changing the rate resets the samples.
         brutal.set_rate(2 * RATE, &rtt_stats);
         assert_eq!(ack_rate(&brutal), 1.0);
-        assert_eq!(
-            brutal.get_congestion_window(),
-            expected_cwnd(2 * RATE, 1.0)
-        );
+        assert_eq!(brutal.get_congestion_window(), expected_cwnd(2 * RATE, 1.0));
 
         congestion_event(&mut brutal, now, 0, 49, &rtt_stats);
         assert_eq!(ack_rate(&brutal), 1.0);
@@ -657,10 +655,7 @@ mod tests {
         // Going back to 0 creates a new BBRv2 instance.
         brutal.set_rate(0, &rtt_stats);
         assert!(matches!(brutal.mode, Mode::Bbr(_)));
-        assert_eq!(
-            brutal.get_congestion_window(),
-            INITIAL_WINDOW_PACKETS * MSS
-        );
+        assert_eq!(brutal.get_congestion_window(), INITIAL_WINDOW_PACKETS * MSS);
 
         brutal.set_rate(0, &rtt_stats);
         assert!(matches!(brutal.mode, Mode::Bbr(_)));
