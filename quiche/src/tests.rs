@@ -4587,6 +4587,55 @@ fn stop_sending_stream_ack_race(
 }
 
 #[rstest]
+fn uni_stream_local_shutdown_before_read(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] send_fin: bool,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    pipe.handshake().unwrap();
+
+    let mut buf = [0u8; 32];
+
+    // Client sends some data.
+    assert_eq!(pipe.client.stream_send(2, b"hello", send_fin), Ok(5));
+    pipe.advance().unwrap();
+
+    if !send_fin {
+        // Client resets the stream.
+        pipe.client.stream_shutdown(2, Shutdown::Write, 0).unwrap();
+        pipe.advance().unwrap();
+    }
+
+    // Client state is cleaned up, while the server retains the stream until a
+    // local operation.
+    assert_eq!(pipe.client.streams.len(), 0);
+    assert_eq!(pipe.server.streams.len(), 1);
+
+    // Server shuts down stream before any read.
+    pipe.server.stream_shutdown(2, Shutdown::Read, 0).unwrap();
+
+    // Server state is correctly cleaned up.
+    assert_eq!(pipe.server.streams.len(), 0);
+    assert_eq!(pipe.server.stream_readable_next(), None);
+    assert_eq!(
+        pipe.server.stream_recv(2, &mut buf),
+        Err(Error::InvalidStreamState(2))
+    );
+    assert_eq!(pipe.server.streams.len(), 0);
+
+    // State remains cleaned up even after packet exchange.
+    pipe.advance().unwrap();
+
+    assert_eq!(pipe.server.stream_readable_next(), None);
+    assert_eq!(
+        pipe.server.stream_recv(2, &mut buf),
+        Err(Error::InvalidStreamState(2))
+    );
+    assert_eq!(pipe.server.streams.len(), 0);
+}
+
+#[rstest]
 fn stream_shutdown_read(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
     #[values(true, false)] discard: bool,
@@ -6515,7 +6564,13 @@ fn retry_with_pto(
 
     let mut pipe = test_utils::Pipe::with_server_config(&mut config).unwrap();
 
-    // Client sends initial flight.
+    // Client's first Initial is lost, so the Retry answers its PTO probe.
+    pipe.client.send(&mut buf).unwrap();
+
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
     let (mut len, _) = pipe.client.send(&mut buf).unwrap();
 
     // Server sends Retry packet.
@@ -6535,6 +6590,9 @@ fn retry_with_pto(
 
     // Client receives Retry and sends new Initial.
     assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+
+    let recovery = &pipe.client.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.pto_count(), 0);
 
     let (len, send_info) = pipe.client.send(&mut buf).unwrap();
 
@@ -13089,13 +13147,52 @@ fn send_ack_eliciting_causes_ping(
     // First establish a connection
     let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
 
     // Queue a PING frame
     pipe.server.send_ack_eliciting().unwrap();
 
-    // Make sure ping is sent
+    // Leave cwnd for the packet overhead, but not for the minimum payload.
+    let crypto_overhead = pipe.server.crypto_ctx[packet::Epoch::Application]
+        .crypto_overhead()
+        .unwrap();
+    let overhead = 1 + pipe.client.source_id().len() + 1 + crypto_overhead;
+    let active_pid = pipe.server.paths.get_active_path_id().unwrap();
+    let path = pipe.server.paths.get(active_pid).unwrap();
+    let cwnd_available = path.recovery.cwnd_available();
+    let pkt_num = pipe.server.next_pkt_num;
+    pipe.server.next_pkt_num += 1;
+    let sent_pkt = test_utils::helper_packet_sent(
+        pkt_num,
+        Instant::now(),
+        cwnd_available - overhead - PAYLOAD_MIN_LEN + 1,
+    );
+    let handshake_status = pipe.server.handshake_status();
+    pipe.server
+        .on_packet_sent(
+            active_pid,
+            sent_pkt,
+            packet::Epoch::Application,
+            handshake_status,
+            Instant::now(),
+        )
+        .unwrap();
+
+    // Make sure ping is not sent when it can't be padded
     let mut buf = [0; 1500];
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(pipe.server.send(&mut buf), Err(Error::Done));
+
+    // Make sure ping is sent once the packet is acknowledged
+    let mut ranges = ranges::RangeSet::default();
+    ranges.insert(pkt_num..pkt_num + 1);
+    let frames = [frame::Frame::ACK {
+        ack_delay: 0,
+        ranges,
+        ecn_counts: None,
+    }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
 
     let frames =
         test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
@@ -14434,10 +14531,11 @@ fn stream_empty_fin_is_not_complete_until_fin_acked(
 }
 
 #[rstest]
-/// Tests that a lost zero-length FIN is retransmitted after all stream data has
-/// already been acknowledged.
+/// Tests that a lost FIN is retransmitted after its data was already
+/// acknowledged, whether the lost frame carried data or not.
 fn stream_empty_fin_is_retransmitted(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] fin_with_data: bool,
 ) {
     let mut buf = [0; 65535];
 
@@ -14449,20 +14547,50 @@ fn stream_empty_fin_is_retransmitted(
     assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((5, true)));
 
     assert_eq!(pipe.server.stream_send(4, b"response", false), Ok(8));
-    assert_eq!(pipe.advance(), Ok(()));
-    assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
 
-    assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+    if fin_with_data {
+        // The PTO probe retransmits the data together with the FIN.
+        let data_flight = test_utils::emit_flight(&mut pipe.server).unwrap();
 
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
-    let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+        let timer = pipe.server.timeout().unwrap();
+        std::thread::sleep(timer + Duration::from_millis(1));
+        pipe.server.on_timeout();
 
-    assert!(frames.iter().any(|f| matches!(
-        f,
-        frame::Frame::Stream { stream_id: 4, data }
-            if data.off() == 8 && data.is_empty() && data.fin()
-    )));
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+
+        let (len, _) = pipe.server.send(&mut buf).unwrap();
+        let frames =
+            test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data }
+                if data.off() == 0 && data.len() == 8 && data.fin()
+        )));
+
+        // Lose the probe, but deliver and acknowledge the original data.
+        test_utils::process_flight(&mut pipe.client, data_flight).unwrap();
+        assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+        assert_eq!(pipe.server.streams.get(4).unwrap().send.ack_off(), 8);
+    } else {
+        assert_eq!(pipe.advance(), Ok(()));
+        assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
+
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+
+        let (len, _) = pipe.server.send(&mut buf).unwrap();
+        let frames =
+            test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data }
+                if data.off() == 8 && data.is_empty() && data.fin()
+        )));
+    }
 
     test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
 
@@ -14475,6 +14603,71 @@ fn stream_empty_fin_is_retransmitted(
         frame::Frame::Stream { stream_id: 4, data }
             if data.off() == 8 && data.is_empty() && data.fin()
     )));
+}
+
+#[rstest]
+/// Tests that a FIN is sent when retransmitted data ends before an already
+/// acknowledged tail, unless the FIN was already sent with that tail.
+fn stream_fin_is_sent_after_retransmission_before_acked_tail(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] fin_with_tail: bool,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(4096);
+    config.set_initial_max_stream_data_bidi_local(1024);
+    config.set_initial_max_stream_data_bidi_remote(1024);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((5, true)));
+
+    let data = vec![42; 256];
+    assert_eq!(pipe.server.stream_send(4, &data, fin_with_tail), Ok(256));
+
+    let mut flight =
+        test_utils::emit_flight_with_max_buffer(&mut pipe.server, 64, None, None)
+            .unwrap();
+    assert!(flight.len() > 3);
+
+    // Only deliver the last packet. Its ACK declares all the others lost.
+    let tail = flight.pop().unwrap();
+    test_utils::process_flight(&mut pipe.client, vec![tail]).unwrap();
+    test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
+
+    if !fin_with_tail {
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+    }
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    let mut frames = Vec::new();
+
+    for (mut pkt, _) in flight.clone() {
+        frames
+            .extend(test_utils::decode_pkt(&mut pipe.client, &mut pkt).unwrap());
+    }
+
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        frame::Frame::Stream { stream_id: 4, data } if data.off() == 0
+    )));
+
+    // The FIN must be sent only when it wasn't already sent with the tail.
+    assert_eq!(
+        frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data } if data.fin()
+        )),
+        !fin_with_tail,
+        "unexpected FIN in {frames:?}"
+    );
+
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((256, true)));
 }
 
 #[rstest]

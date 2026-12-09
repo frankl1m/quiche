@@ -370,8 +370,6 @@ pub struct LegacyRecovery {
 
     bytes_in_flight: BytesInFlight,
 
-    bytes_sent: usize,
-
     bytes_lost: u64,
 
     pub max_datagram_size: usize,
@@ -412,8 +410,6 @@ impl LegacyRecovery {
             time_thresh: INITIAL_TIME_THRESHOLD,
 
             bytes_in_flight: Default::default(),
-
-            bytes_sent: 0,
 
             bytes_lost: 0,
 
@@ -650,8 +646,6 @@ impl RecoveryOps for LegacyRecovery {
             self.set_loss_detection_timer(handshake_status, now);
         }
 
-        self.bytes_sent += sent_bytes;
-
         #[cfg(test)]
         {
             self.epochs[epoch].test_largest_sent_pkt_num_on_path = self.epochs
@@ -867,6 +861,10 @@ impl RecoveryOps for LegacyRecovery {
         epoch.loss_time = None;
         epoch.loss_probes = 0;
         epoch.in_flight_count = 0;
+
+        // Discarding a packet number space is forward progress, so the PTO
+        // backoff starts over (RFC 9002, Appendix A.11).
+        self.pto_count = 0;
 
         self.set_loss_detection_timer(handshake_status, now);
     }
@@ -1146,7 +1144,7 @@ pub struct Acked {
 
     pub rtt: Duration,
 
-    pub delivered: usize,
+    pub delivered: u64,
 
     pub delivered_time: Instant,
 

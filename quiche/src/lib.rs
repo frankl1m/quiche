@@ -4343,20 +4343,17 @@ impl<F: BufFactory> Connection<F> {
 
                         let was_flushable = stream.is_flushable();
 
-                        let empty_fin = length == 0 && fin;
-
                         let retransmitted =
                             stream.send.retransmit(offset, length);
+
+                        if fin {
+                            stream.send.retransmit_fin();
+                        }
 
                         // If the stream is now flushable push it to the
                         // flushable queue, but only if it wasn't already
                         // queued.
-                        //
-                        // Consider the stream flushable also when we are
-                        // sending a zero-length frame that has the fin flag
-                        // set.
-                        if (stream.is_flushable() || empty_fin) && !was_flushable
-                        {
+                        if stream.is_flushable() && !was_flushable {
                             let priority_key = Arc::clone(&stream.priority_key);
                             self.streams.insert_flushable(&priority_key);
                         }
@@ -4657,12 +4654,6 @@ impl<F: BufFactory> Connection<F> {
             },
         }
 
-        // Make sure there is enough space for the minimum payload length.
-        if left < PAYLOAD_MIN_LEN {
-            path.recovery.update_app_limited(false);
-            return Err(Error::Done);
-        }
-
         let mut frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
 
         let mut ack_eliciting = false;
@@ -4759,6 +4750,13 @@ impl<F: BufFactory> Connection<F> {
             send_limit_from_cwnd
                 .saturating_sub(left_before_packing_ack_frame - left),
         );
+
+        // Make sure there is enough space for the minimum payload length.
+        // ACK frames are always longer than that.
+        if frames.is_empty() && left < PAYLOAD_MIN_LEN {
+            path.recovery.update_app_limited(false);
+            return Err(Error::Done);
+        }
 
         let mut challenge_data = None;
 
@@ -6294,8 +6292,6 @@ impl<F: BufFactory> Connection<F> {
 
         let writable = stream.is_writable();
 
-        let empty_fin = len == 0 && fin;
-
         if sent < cap {
             let max_off = stream.send.max_off();
 
@@ -6310,10 +6306,7 @@ impl<F: BufFactory> Connection<F> {
 
         // If the stream is now flushable push it to the flushable queue, but
         // only if it wasn't already queued.
-        //
-        // Consider the stream flushable also when we are sending a zero-length
-        // frame that has the fin flag set.
-        if (flushable || empty_fin) && !was_flushable {
+        if flushable && !was_flushable {
             self.streams.insert_flushable(&priority_key);
         }
 
