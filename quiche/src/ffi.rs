@@ -142,7 +142,16 @@ pub extern "C" fn quiche_enable_debug_logging(
 
 #[no_mangle]
 pub extern "C" fn quiche_config_new(version: u32) -> *mut Config {
-    match Config::new(version) {
+    // BoringSSL 5 offers X25519MLKEM768 by default, which splits the
+    // ClientHello in two datagrams: a lossy handshake and 0-RTT get slower.
+    // Keep the groups of BoringSSL 4; quiche_config_set_curves_list() changes
+    // them.
+    let config = Config::new(version).and_then(|mut c| {
+        c.set_curves_list("X25519:P-256:P-384")?;
+        Ok(c)
+    });
+
+    match config {
         Ok(c) => Box::into_raw(Box::new(c)),
 
         Err(_) => ptr::null_mut(),
