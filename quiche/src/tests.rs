@@ -15276,3 +15276,18 @@ fn brutal_rate_on_new_paths() {
     let server_path = pipe.server.paths.get(server_pid).unwrap();
     assert_eq!(server_path.recovery.pacing_rate(), 20_000_000);
 }
+
+#[rstest]
+/// An initial RTT longer than the system's uptime must not underflow `Instant`.
+fn huge_initial_rtt(
+    #[values("reno", "cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_rtt(Duration::from_millis(u64::MAX));
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(0, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.server.stream_readable(0));
+}

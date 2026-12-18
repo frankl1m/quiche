@@ -209,7 +209,7 @@ impl RecoveryEpoch {
             }
         }
 
-        self.drain_acked_and_lost_packets(now - rtt_stats.rtt());
+        self.drain_acked_and_lost_packets(now, rtt_stats.rtt());
 
         Ok(AckedDetectionResult {
             acked_bytes,
@@ -303,7 +303,7 @@ impl RecoveryEpoch {
         }
     }
 
-    fn drain_acked_and_lost_packets(&mut self, loss_thresh: Instant) {
+    fn drain_acked_and_lost_packets(&mut self, now: Instant, rtt: Duration) {
         // In order to avoid removing elements from the middle of the list
         // (which would require copying other elements to compact the list),
         // we only remove a contiguous range of elements from the start of the
@@ -314,7 +314,9 @@ impl RecoveryEpoch {
         // time, once the gaps have been filled.
         while let Some(pkt) = self.sent_packets.front() {
             if let Some(time_lost) = pkt.time_lost {
-                if time_lost > loss_thresh {
+                // `now - rtt` could underflow: on Windows an `Instant` can't
+                // go before boot, and the initial RTT is set by the user.
+                if now.saturating_duration_since(time_lost) < rtt {
                     break;
                 }
             }
@@ -593,7 +595,7 @@ impl LegacyRecovery {
             .saturating_subtract(loss.pmtud_lost_bytes, now);
 
         self.epochs[epoch]
-            .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
+            .drain_acked_and_lost_packets(now, self.rtt_stats.rtt());
 
         self.congestion.lost_count += loss.lost_packets;
 
@@ -775,7 +777,7 @@ impl RecoveryOps for LegacyRecovery {
         self.set_loss_detection_timer(handshake_status, now);
 
         self.epochs[epoch]
-            .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
+            .drain_acked_and_lost_packets(now, self.rtt_stats.rtt());
 
         Ok(OnAckReceivedOutcome {
             lost_packets,
