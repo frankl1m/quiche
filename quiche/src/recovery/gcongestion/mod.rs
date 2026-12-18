@@ -156,6 +156,15 @@ impl Congestion {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn samples_app_limited(&self) -> bool {
+        match self {
+            Congestion::BBRv2(bbr) => bbr.samples_app_limited(),
+            // Only its BBRv2 fallback samples the bandwidth.
+            Congestion::Brutal(_) => false,
+        }
+    }
+
     pub(crate) fn time_sent_set_to_now(&self) -> bool {
         match self {
             Congestion::BBRv2(bbr) => bbr.time_sent_set_to_now(),
