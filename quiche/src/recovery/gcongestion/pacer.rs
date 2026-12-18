@@ -217,12 +217,7 @@ impl Pacer {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
         } else if prior_in_flight > 0 && bytes_in_flight == 0 {
-            // When entering quiescence, replenish burst tokens up to one bulk
-            // write without exceeding the current CWND in packets.
-            self.burst_tokens = self
-                .initial_burst_size
-                .min(self.sender.get_congestion_window_in_packets());
-            self.ideal_next_packet_send_time = ReleaseTime::Immediate;
+            self.on_quiescence();
         }
 
         if let Some(max_pacing_rate) = self.max_pacing_rate {
@@ -233,6 +228,16 @@ impl Pacer {
                 self.sender.limit_cwnd(max_cwnd as usize);
             }
         }
+    }
+
+    /// Called when the last bytes in flight go away without loss.
+    pub fn on_quiescence(&mut self) {
+        // When entering quiescence, replenish burst tokens up to one bulk
+        // write without exceeding the current CWND in packets.
+        self.burst_tokens = self
+            .initial_burst_size
+            .min(self.sender.get_congestion_window_in_packets());
+        self.ideal_next_packet_send_time = ReleaseTime::Immediate;
     }
 
     pub fn on_packet_neutered(&mut self, packet_number: u64) {

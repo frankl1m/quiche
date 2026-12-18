@@ -2504,6 +2504,46 @@ mod tests {
     }
 
     #[rstest]
+    fn discarded_space_replenishes_unpaced_burst(
+        #[values("bbr2_gcongestion", "brutal")] cc_algorithm_name: &str,
+        #[values(false, true)] abandon_path: bool,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        assert_eq!(cfg.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+
+        let mut r = Recovery::new(&cfg);
+        let now = Instant::now();
+        let status = HandshakeStatus::default();
+
+        let send = |r: &mut Recovery, pkt_num: u64, epoch: packet::Epoch| {
+            r.on_packet_sent(
+                test_utils::helper_packet_sent(pkt_num, now, 1000),
+                epoch,
+                HandshakeStatus::default(),
+                now,
+                "",
+            );
+        };
+
+        // Spend burst tokens on packets that are never acked.
+        for pkt_num in 0..5 {
+            send(&mut r, pkt_num, packet::Epoch::Handshake);
+        }
+
+        if abandon_path {
+            r.on_path_abandoned(packet::Epoch::Handshake, status, now);
+        } else {
+            r.on_pkt_num_space_discarded(packet::Epoch::Handshake, status, now);
+        }
+        assert_eq!(r.bytes_in_flight(), 0);
+
+        for pkt_num in 5..15 {
+            send(&mut r, pkt_num, packet::Epoch::Application);
+            assert_eq!(r.get_packet_send_time(now), now, "packet {pkt_num}");
+        }
+    }
+
+    #[rstest]
     fn pacing_after_quiescence(
         #[values("bbr2_gcongestion", "brutal")] cc_algorithm_name: &str,
     ) {

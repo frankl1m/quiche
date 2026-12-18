@@ -1036,8 +1036,13 @@ impl RecoveryOps for GRecovery {
         now: Instant,
     ) {
         let epoch = &mut self.epochs[epoch];
+        let prior_in_flight = self.bytes_in_flight.get();
         self.bytes_in_flight
             .saturating_subtract(epoch.discard(&mut self.pacer), now);
+
+        if prior_in_flight > 0 && self.bytes_in_flight.get() == 0 {
+            self.pacer.on_quiescence();
+        }
 
         // Discarding a packet number space is forward progress, so the PTO
         // backoff starts over (RFC 9002, Appendix A.11).
@@ -1060,8 +1065,13 @@ impl RecoveryOps for GRecovery {
         now: Instant,
     ) {
         let epoch = &mut self.epochs[epoch];
+        let prior_in_flight = self.bytes_in_flight.get();
         self.bytes_in_flight
             .saturating_subtract(epoch.abandon(&mut self.pacer), now);
+
+        if prior_in_flight > 0 && self.bytes_in_flight.get() == 0 {
+            self.pacer.on_quiescence();
+        }
         self.set_loss_detection_timer(handshake_status, now);
     }
 
