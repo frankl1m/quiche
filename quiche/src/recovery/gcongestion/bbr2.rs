@@ -585,7 +585,7 @@ impl BBRv2 {
             self.pacing_rate = Bandwidth::from_bytes_and_time_delta(
                 self.cwnd,
                 network_model.min_rtt(),
-            );
+            ) * self.params.startup_pacing_gain;
 
             if let Some(pacing_rate) =
                 self.params.initial_pacing_rate_bytes_per_second
@@ -772,15 +772,6 @@ impl CongestionControl for BBRv2 {
     fn on_retransmission_timeout(&mut self, _packets_retransmitted: bool) {}
 
     fn on_connection_migration(&mut self) {}
-
-    fn is_in_recovery(&self) -> bool {
-        // BBRv2 has no recovery state, as in Google's Bbr2Sender::InRecovery().
-        // The pacer asks this right after `on_packet_sent()`, which has just
-        // taken `last_quiescence_start` when leaving quiescence, so deriving it
-        // from there reported "in recovery" at exactly that moment and the
-        // pacer never granted the unpaced burst after quiescence.
-        false
-    }
 
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         bytes_in_flight >= self.get_congestion_window()

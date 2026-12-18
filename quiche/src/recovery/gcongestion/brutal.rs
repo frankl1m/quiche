@@ -393,13 +393,6 @@ impl CongestionControl for Brutal {
         }
     }
 
-    fn is_in_recovery(&self) -> bool {
-        match &self.mode {
-            Mode::Bbr(bbr) => bbr.is_in_recovery(),
-            Mode::Brutal(_) => false,
-        }
-    }
-
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         match &self.mode {
             Mode::Bbr(bbr) => bbr.is_cwnd_limited(bytes_in_flight),
@@ -677,7 +670,6 @@ mod tests {
             brutal.on_retransmission_timeout(true);
 
             assert_eq!(brutal.get_congestion_window(), floor_cwnd);
-            assert!(!brutal.is_in_recovery());
             assert!(brutal.can_send(floor_cwnd));
         }
     }
