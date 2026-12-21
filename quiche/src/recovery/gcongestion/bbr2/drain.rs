@@ -39,8 +39,12 @@ use super::mode::Cycle;
 use super::mode::Mode;
 use super::mode::ModeImpl;
 use super::network_model::BBRv2NetworkModel;
+use super::network_model::DEFAULT_MSS;
 use super::BBRv2CongestionEvent;
 use super::Limits;
+
+/// The floor of the drain target: BBR.MinPipeCwnd in draft-ietf-ccwg-bbr.
+const MIN_PIPE_CWND: usize = 4 * DEFAULT_MSS;
 
 #[derive(Debug)]
 pub(super) struct Drain {
@@ -115,6 +119,9 @@ impl Drain {
     }
 
     fn drain_target(&self) -> usize {
-        self.model.bdp0()
+        // A sender that always has another packet paced never gets below a BDP
+        // smaller than one packet, and would stay here, at the drain pacing
+        // rate, until PROBE_RTT.
+        self.model.bdp0().max(MIN_PIPE_CWND)
     }
 }
