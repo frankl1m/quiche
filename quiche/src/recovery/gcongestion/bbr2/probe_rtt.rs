@@ -96,7 +96,7 @@ impl ModeImpl for ProbeRTT {
         match self.exit_time {
             None => {
                 if congestion_event.bytes_in_flight <=
-                    self.inflight_target(params)
+                    self.inflight_target(params).max(congestion_event.min_cwnd)
                 {
                     self.exit_time = Some(
                         congestion_event.event_time + params.probe_rtt_duration,
@@ -171,5 +171,43 @@ mod tests {
         probe_rtt.enter(Instant::now(), None, params);
         assert_eq!(probe_rtt.model.pacing_gain(), 0.8);
         assert_eq!(probe_rtt.model.cwnd_gain(), 0.5);
+    }
+
+    #[test]
+    fn probe_rtt_schedules_exit_at_min_cwnd_when_bdp_is_smaller() {
+        let params = &DEFAULT_PARAMS;
+        let now = Instant::now();
+        let min_cwnd = 4 * 1200;
+        // Without bandwidth samples the BDP is zero.
+        let model = BBRv2NetworkModel::new(params, Duration::from_millis(333));
+        let mut mode = ProbeRTT::new(model, Cycle::default());
+
+        for (bytes_in_flight, exit_scheduled) in
+            [(min_cwnd + 1, false), (min_cwnd, true)]
+        {
+            let mut event = BBRv2CongestionEvent::new(
+                now,
+                min_cwnd,
+                min_cwnd,
+                bytes_in_flight,
+                false,
+            );
+            event.bytes_in_flight = bytes_in_flight;
+            let Mode::ProbeRTT(next) = mode.on_congestion_event(
+                bytes_in_flight,
+                now,
+                &[],
+                &[],
+                &mut event,
+                0,
+                params,
+                &mut RecoveryStats::default(),
+                min_cwnd,
+            ) else {
+                panic!("left probe_rtt before its duration");
+            };
+            assert_eq!(next.exit_time.is_some(), exit_scheduled);
+            mode = next;
+        }
     }
 }
